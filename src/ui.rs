@@ -1442,6 +1442,7 @@ fn hud(
     view: Res<View>,
     selection: Res<Selection>,
     queue: Res<ImportQueue>,
+    clipboard: Res<crate::clipboard::SystemClipboard>,
     update: Res<crate::update::UpdateStatus>,
     tabs: Res<Tabs>,
     real: Res<Time<Real>>,
@@ -1547,6 +1548,9 @@ fn hud(
                 }
                 if let Some((done, total)) = queue.progress() {
                     ui.label(text(format!("importing {done}/{total}")));
+                }
+                if let Some(count) = clipboard.copy_progress() {
+                    ui.label(text(format!("copying {count} nodes")));
                 }
                 if let Some(tab) = tabs.stored.get(tabs.active)
                     && tab.merge.read_only

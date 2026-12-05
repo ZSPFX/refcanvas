@@ -11,12 +11,14 @@ use bevy::window::{FileDragAndDrop, PrimaryWindow};
 use bevy_egui::EguiContexts;
 
 use crate::canvas::camera::View;
+use crate::canvas::frames;
 use crate::canvas::manipulate::{ZCounter, spawn_image_node_with_z};
 use crate::canvas::node::{ImageData, NodeSnapshot, Pose, to_bevy_image};
 use crate::canvas::undo::{NodeData, NodeRecord, UndoEntry, UndoStack};
+use crate::clipboard::{PasteNode, PastedPlacement};
 use crate::project::tabs::Tabs;
 
-use super::oplog::MergeState;
+use super::oplog::{MergeState, SavedNode};
 use super::store::ProjectStore;
 
 /// preview longest edge, px; the cap in `persist` and `node` must match.
@@ -24,28 +26,25 @@ const PREVIEW_MAX: u32 = 512;
 /// keep unreferenced media this long before deleting it
 pub const MEDIA_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_IN_FLIGHT: usize = 6;
-/// per-folder import cap (safety valve).
+/// per-batch import cap (safety valve).
 const MAX_FOLDER_FILES: usize = 1000;
 /// drop-grid spacing, world units.
 const DROP_GRID_CELL: f32 = 520.0;
 
 enum ImportSource {
     File(PathBuf),
-    /// clipboard pixels: no source file, so encoded as PNG. `placement` is set
-    /// for in-app copies and carries the transform to restore.
+    /// clipboard pixels: no source file, so encoded as PNG.
     Pixels {
         name: String,
         image: image::RgbaImage,
-        placement: Option<PastedPlacement>,
     },
-}
-
-/// display transform to restore for a pasted image; its pixels are already
-/// cropped and flattened, so there is no crop to keep.
-#[derive(Clone, Copy, Debug)]
-pub struct PastedPlacement {
-    pub size: Vec2,
-    pub z: f32,
+    /// one node from an in-app copy.
+    Node {
+        saved: SavedNode,
+        source_root: PathBuf,
+        abs_src: Option<PathBuf>,
+        placement: PastedPlacement,
+    },
 }
 
 impl ImportSource {
@@ -54,6 +53,11 @@ impl ImportSource {
         match self {
             ImportSource::File(path) => path.clone(),
             ImportSource::Pixels { name, .. } => PathBuf::from(name),
+            ImportSource::Node { saved, abs_src, .. } => abs_src
+                .clone()
+                .or_else(|| saved.src.clone().map(PathBuf::from))
+                .or_else(|| saved.label.clone().map(PathBuf::from))
+                .unwrap_or_default(),
         }
     }
 }
@@ -72,9 +76,20 @@ pub struct StartupImport(pub PathBuf);
 
 struct Incoming {
     index: usize,
-    result: anyhow::Result<ImportedImage>,
-    /// set for in-app clipboard pastes.
-    placement: Option<PastedPlacement>,
+    result: anyhow::Result<ImportedNode>,
+}
+
+enum ImportedNode {
+    Image {
+        image: ImportedImage,
+        placement: Option<PastedPlacement>,
+        orig_name: Option<String>,
+    },
+    Frame {
+        label: String,
+        pose: Pose,
+        z: f32,
+    },
 }
 
 struct ImportedImage {
@@ -119,13 +134,12 @@ pub fn enqueue_paths(queue: &mut ImportQueue, spawn_center: Vec2, paths: Vec<Pat
     enqueue_sources(queue, spawn_center, sources);
 }
 
-/// queue clipboard pixels as one import. `placement` is the display size and
-/// z recorded on copy; rotation, flips and crop are already baked in.
+/// queue clipboard pixels as one import. the image lands at the cursor at its
+/// default display size.
 pub fn enqueue_clipboard_image(
     queue: &mut ImportQueue,
     spawn_center: Vec2,
     image: image::RgbaImage,
-    placement: Option<PastedPlacement>,
 ) {
     enqueue_sources(
         queue,
@@ -133,9 +147,26 @@ pub fn enqueue_clipboard_image(
         vec![ImportSource::Pixels {
             name: "clipboard.png".to_string(),
             image,
-            placement,
         }],
     );
+}
+
+/// queue a rich clipboard selection. images are imported into this project,
+/// frames spawn without touching the media store.
+pub fn enqueue_clipboard_nodes(queue: &mut ImportQueue, spawn_center: Vec2, nodes: Vec<PasteNode>) {
+    if nodes.is_empty() {
+        return;
+    }
+    let sources = nodes
+        .into_iter()
+        .map(|node| ImportSource::Node {
+            saved: node.saved,
+            source_root: node.source_root,
+            abs_src: node.abs_src,
+            placement: node.placement,
+        })
+        .collect();
+    enqueue_sources(queue, spawn_center, sources);
 }
 
 fn enqueue_sources(queue: &mut ImportQueue, spawn_center: Vec2, mut sources: Vec<ImportSource>) {
@@ -287,18 +318,9 @@ pub fn pump_import_queue(
             break;
         };
         let store = store.clone();
-        // placement belongs to the decoded pixels, so grab it before the source moves.
-        let placement = match &source {
-            ImportSource::Pixels { placement, .. } => *placement,
-            ImportSource::File(_) => None,
-        };
         let task = AsyncComputeTaskPool::get().spawn(async move {
             let result = import_one(&store, source);
-            Incoming {
-                index,
-                result,
-                placement,
-            }
+            Incoming { index, result }
         });
         queue.in_flight.push(task);
     }
@@ -336,39 +358,70 @@ pub fn collect_imports(
     let total = queue.batch_total.max(1);
     let mut imported_records: Vec<NodeRecord> = Vec::new();
     for incoming in done {
+        let index = incoming.index;
         match incoming.result {
-            Ok(imported) => {
-                // pasted pixels are already cropped/flattened, so crop is the whole
-                // file. in-app copies restore size and z; others land on the cursor.
+            Ok(ImportedNode::Frame { label, pose, z }) => {
+                zc.0 = zc.0.max(z);
+                let entity =
+                    frames::spawn_frame(&mut commands, tab_id, true, None, label.clone(), pose, z);
+                imported_records.push(NodeRecord {
+                    entity,
+                    tab_id,
+                    data: NodeData::Frame { label },
+                    snap: NodeSnapshot {
+                        pose,
+                        z,
+                        flip_x: false,
+                        flip_y: false,
+                        crop: Rect::from_corners(Vec2::ZERO, Vec2::ONE),
+                        px_scale: 1.0,
+                    },
+                });
+            }
+            Ok(ImportedNode::Image {
+                image: imported,
+                placement,
+                orig_name,
+            }) => {
+                // rich pastes keep their crop, plain clipboard images are whole.
                 let natural = imported.natural;
-                let crop = ImageData::full_crop(natural);
-                let (pose, px_scale, z) = match incoming.placement {
-                    Some(placement) => {
-                        let natural_f = natural.as_vec2().max(Vec2::ONE);
-                        let px_scale = (placement.size.x / natural_f.x)
-                            .max(placement.size.y / natural_f.y)
-                            .max(1e-4);
+                let (crop, px_scale, pose, z, flip_x, flip_y) = match placement {
+                    Some(PastedPlacement {
+                        pose,
+                        z,
+                        crop,
+                        px_scale,
+                        flip_x,
+                        flip_y,
+                    }) => {
+                        let crop = clamp_crop(crop, natural);
+                        let px_scale = px_scale.max(1e-4);
                         (
-                            Pose {
-                                center: queue.batch_center,
-                                size: crop.size() * px_scale,
-                                rot: 0.0,
-                            },
+                            crop,
                             px_scale,
-                            placement.z,
+                            Pose {
+                                size: crop.size() * px_scale,
+                                ..pose
+                            },
+                            z,
+                            flip_x,
+                            flip_y,
                         )
                     }
                     None => {
+                        let crop = ImageData::full_crop(natural);
                         let px_scale = ImageData::default_px_scale(natural);
                         (
+                            crop,
+                            px_scale,
                             Pose {
-                                center: queue.batch_center
-                                    + grid_cell_offset(incoming.index, total),
+                                center: queue.batch_center + grid_cell_offset(index, total),
                                 size: crop.size() * px_scale,
                                 rot: 0.0,
                             },
-                            px_scale,
                             zc.next(),
+                            false,
+                            false,
                         )
                     }
                 };
@@ -376,7 +429,9 @@ pub fn collect_imports(
                 let data = ImageData {
                     rel_path: imported.rel_path,
                     abs_path: imported.abs_path,
-                    orig_name: imported.orig_name,
+                    orig_name: orig_name
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(imported.orig_name),
                     hash: imported.hash,
                     natural,
                     preview: images.add(imported.preview),
@@ -386,8 +441,16 @@ pub fn collect_imports(
                     px_scale,
                 };
                 let data_for_record = data.clone();
-                let entity =
-                    spawn_image_node_with_z(&mut commands, data, pose, tab_id, true, z, false, false);
+                let entity = spawn_image_node_with_z(
+                    &mut commands,
+                    data,
+                    pose,
+                    tab_id,
+                    true,
+                    z,
+                    flip_x,
+                    flip_y,
+                );
                 imported_records.push(NodeRecord {
                     entity,
                     tab_id,
@@ -395,8 +458,8 @@ pub fn collect_imports(
                     snap: NodeSnapshot {
                         pose,
                         z,
-                        flip_x: false,
-                        flip_y: false,
+                        flip_x,
+                        flip_y,
                         crop,
                         px_scale,
                     },
@@ -409,6 +472,17 @@ pub fn collect_imports(
         undo.push(UndoEntry::Added {
             items: imported_records,
         });
+    }
+}
+
+fn clamp_crop(crop: Rect, natural: UVec2) -> Rect {
+    let full = ImageData::full_crop(natural);
+    let min = crop.min.clamp(full.min, full.max);
+    let max = crop.max.clamp(full.min, full.max);
+    if max.x <= min.x || max.y <= min.y {
+        full
+    } else {
+        Rect::from_corners(min, max)
     }
 }
 
@@ -428,32 +502,112 @@ fn grid_cell_offset(index: usize, total: usize) -> Vec2 {
 
 // worker
 
-fn import_one(store: &ProjectStore, source: ImportSource) -> anyhow::Result<ImportedImage> {
-    let (bytes, dyn_img, ext, orig_name) = match source {
-        ImportSource::File(path) => {
-            let bytes = std::fs::read(&path)?;
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "png".to_string());
-            let orig_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "image".to_string());
-            let dyn_img = image::load_from_memory(&bytes)?;
-            (bytes, dyn_img, ext, orig_name)
-        }
-        ImportSource::Pixels { name, image, .. } => {
+fn import_one(store: &ProjectStore, source: ImportSource) -> anyhow::Result<ImportedNode> {
+    match source {
+        ImportSource::File(path) => Ok(ImportedNode::Image {
+            image: import_path(store, &path)?,
+            placement: None,
+            orig_name: None,
+        }),
+        ImportSource::Pixels { name, image } => {
             let bytes = encode_png(&image)?;
-            (
-                bytes,
-                image::DynamicImage::ImageRgba8(image),
-                "png".to_string(),
-                name,
-            )
+            Ok(ImportedNode::Image {
+                image: import_bytes(store, bytes, "png".to_string(), name)?,
+                placement: None,
+                orig_name: None,
+            })
         }
-    };
+        ImportSource::Node {
+            saved,
+            source_root,
+            abs_src,
+            placement,
+        } => {
+            if saved.kind == "frame" {
+                return Ok(ImportedNode::Frame {
+                    label: saved.label.unwrap_or_else(|| "Frame".to_string()),
+                    pose: placement.pose,
+                    z: placement.z,
+                });
+            }
+            anyhow::ensure!(saved.kind == "image", "unsupported node kind");
+            let Some(path) = resolve_source(store, &saved, &source_root, abs_src.as_deref()) else {
+                anyhow::bail!(
+                    "source image missing for {}",
+                    saved
+                        .orig_name
+                        .as_deref()
+                        .or(saved.src.as_deref())
+                        .unwrap_or("clipboard node")
+                );
+            };
+            Ok(ImportedNode::Image {
+                image: import_path(store, &path)?,
+                placement: Some(placement),
+                orig_name: saved.orig_name,
+            })
+        }
+    }
+}
+
+/// try the copied absolute path, then the source project, then a blob already
+/// present in this project.
+fn resolve_source(
+    store: &ProjectStore,
+    saved: &SavedNode,
+    source_root: &Path,
+    abs_src: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = abs_src
+        && path.is_file()
+    {
+        return Some(path.to_path_buf());
+    }
+    if let Some(src) = &saved.src
+        && !src.is_empty()
+    {
+        let path = source_root.join(src);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(hash) = &saved.hash
+        && !hash.is_empty()
+    {
+        let short = hash.get(..16).unwrap_or(hash);
+        for ext in [
+            "png", "jpg", "jpeg", "webp", "bmp", "gif", "tga", "tif", "tiff",
+        ] {
+            let path = store.images_dir().join(format!("{short}.{ext}"));
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn import_path(store: &ProjectStore, path: &Path) -> anyhow::Result<ImportedImage> {
+    let bytes = std::fs::read(path)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+    let orig_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".to_string());
+    import_bytes(store, bytes, ext, orig_name)
+}
+
+fn import_bytes(
+    store: &ProjectStore,
+    bytes: Vec<u8>,
+    ext: String,
+    orig_name: String,
+) -> anyhow::Result<ImportedImage> {
+    let dyn_img = image::load_from_memory(&bytes)?;
     let natural = UVec2::new(dyn_img.width().max(1), dyn_img.height().max(1));
 
     let hash = blake3::hash(&bytes).to_hex().to_string();
@@ -705,6 +859,44 @@ mod tests {
                 .exists()
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rich_source_falls_back_to_a_target_hash_blob() {
+        let root = std::env::temp_dir().join(format!(
+            "refcanvas-rich-source-{}-{}",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        let store = ProjectStore { root: root.clone() };
+        store.ensure_dirs().unwrap();
+        let blob = store.images_dir().join("abcd.png");
+        std::fs::write(&blob, b"x").unwrap();
+        let saved = SavedNode {
+            kind: "image".to_string(),
+            src: Some("images/missing.png".to_string()),
+            hash: Some("abcd".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_source(&store, &saved, Path::new("/does/not/exist"), None),
+            Some(blob)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn crop_is_clamped_to_the_imported_natural_size() {
+        let crop = Rect::from_corners(Vec2::new(-10.0, -5.0), Vec2::new(500.0, 60.0));
+        assert_eq!(
+            clamp_crop(crop, UVec2::new(100, 50)),
+            Rect::from_corners(Vec2::ZERO, Vec2::new(100.0, 50.0))
+        );
+        let empty = Rect::from_corners(Vec2::new(40.0, 40.0), Vec2::new(40.0, 45.0));
+        assert_eq!(
+            clamp_crop(empty, UVec2::new(100, 50)),
+            ImageData::full_crop(UVec2::new(100, 50))
+        );
     }
 
     #[test]

@@ -5,7 +5,6 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::EguiContexts;
 
 use super::camera::View;
-use super::export;
 use super::frames;
 use super::grid::GridFade;
 use super::hit;
@@ -153,11 +152,13 @@ pub fn shortcuts(
         }
     }
     if ctrl && keys.just_pressed(KeyCode::KeyC) {
-        let nodes = export::gather(&ctx.selection, &q);
-        if nodes.is_empty() {
-            info!("clipboard: nothing to copy, select an image node first");
+        let tab_id = ctx.tabs.active_id().unwrap_or(0);
+        let root = ctx.tabs.root_of(tab_id).unwrap_or_default();
+        let batch = clipboard::gather(&ctx.selection, &q, &root);
+        if batch.selection.nodes.is_empty() {
+            info!("clipboard: nothing to copy, select an image or frame first");
         } else {
-            clipboard::copy_selection(&mut ctx.system_clipboard, nodes);
+            clipboard::copy_selection(&mut ctx.system_clipboard, batch);
         }
     }
     if !read_only && ctrl && keys.just_pressed(KeyCode::KeyD) {

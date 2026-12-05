@@ -191,6 +191,35 @@ pub fn load_into_world(
     Ok(count)
 }
 
+/// natural size, visible crop and scale stored for an image row. callers
+/// normalize the row first so missing fields already have defaults.
+pub(crate) fn saved_image_parts(saved: &SavedNode) -> (UVec2, Rect, f32) {
+    let natural = UVec2::new(
+        saved.img_w.unwrap_or(1).max(1) as u32,
+        saved.img_h.unwrap_or(1).max(1) as u32,
+    );
+    let has_crop = matches!(
+        (saved.crop_w, saved.crop_h),
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0
+    );
+    let crop = if has_crop {
+        Rect::from_corners(
+            Vec2::new(saved.crop_x.unwrap_or(0.0), saved.crop_y.unwrap_or(0.0)),
+            Vec2::new(
+                saved.crop_x.unwrap_or(0.0) + saved.crop_w.unwrap_or(0.0),
+                saved.crop_y.unwrap_or(0.0) + saved.crop_h.unwrap_or(0.0),
+            ),
+        )
+    } else {
+        ImageData::full_crop(natural)
+    };
+    let px_scale = saved.px_scale.filter(|p| *p > 0.0).unwrap_or_else(|| {
+        let nat = natural.as_vec2().max(Vec2::ONE);
+        (saved.w / nat.x).max(saved.h / nat.y).max(1e-4)
+    });
+    (natural, crop, px_scale)
+}
+
 /// spawn one stored node and queue its preview.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_saved_node(
@@ -224,31 +253,9 @@ pub fn spawn_saved_node(
         return None;
     }
     let rel_path = saved.src.clone()?;
-    let natural = UVec2::new(
-        saved.img_w.unwrap_or(1).max(1) as u32,
-        saved.img_h.unwrap_or(1).max(1) as u32,
-    );
+    let (natural, crop, px_scale) = saved_image_parts(saved);
     let hash = saved.hash.clone().unwrap_or_default();
     let abs_path = store.root.join(&rel_path);
-    let has_crop = matches!(
-        (saved.crop_w, saved.crop_h),
-        (Some(w), Some(h)) if w > 0.0 && h > 0.0
-    );
-    let crop = if has_crop {
-        Rect::from_corners(
-            Vec2::new(saved.crop_x.unwrap_or(0.0), saved.crop_y.unwrap_or(0.0)),
-            Vec2::new(
-                saved.crop_x.unwrap_or(0.0) + saved.crop_w.unwrap_or(0.0),
-                saved.crop_y.unwrap_or(0.0) + saved.crop_h.unwrap_or(0.0),
-            ),
-        )
-    } else {
-        ImageData::full_crop(natural)
-    };
-    let px_scale = saved.px_scale.filter(|p| *p > 0.0).unwrap_or_else(|| {
-        let nat = natural.as_vec2().max(Vec2::ONE);
-        (saved.w / nat.x).max(saved.h / nat.y).max(1e-4)
-    });
     let size = crop.size() * px_scale;
     let pose = Pose {
         center: Vec2::new(saved.x, saved.y),

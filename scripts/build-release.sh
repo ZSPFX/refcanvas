@@ -2,7 +2,8 @@
 # Release build: compile once, then write the artifacts to dist/:
 #   refcanvas-<version>-<pkgrel>-x86_64.pkg.tar.zst   (Arch: sudo pacman -U)
 #   refcanvas-<version>-x86_64.AppImage               (everything else)
-#   refcanvas-<version>.exe                           (Windows, cargo-xwin)
+#   refcanvas-<version>-windows-x64-portable.exe     (Windows, no install)
+#   refcanvas-<version>-windows-x64-installer.exe    (Windows, per-user setup)
 #
 # The Arch package is assembled by makepkg from this checkout's working tree (its
 # build() reuses the binary built here), so uncommitted changes are fine.
@@ -57,14 +58,16 @@ strip "$BIN"
 PKG=$(pack_pacman "$BIN")
 APPIMAGE=$(pack_appimage "$BIN" "$VERSION")
 
-WIN=skipped
+WIN_PORTABLE=skipped
+WIN_INSTALLER=skipped
 if [[ $LINUX_ONLY = 1 ]]; then
     echo "refcanvas: --linux-only: skipping the Windows build." >&2
     if compgen -G "$DIST/*.exe" >/dev/null; then
         echo "refcanvas: note: dist/ still holds a .exe from an earlier run - not rebuilt." >&2
     fi
 else
-    WIN=$(pack_windows "$TARGET_DIR" "$VERSION")
+    WIN_PORTABLE=$(pack_windows "$TARGET_DIR" "$VERSION")
+    WIN_INSTALLER=$(pack_windows_installer "$WIN_PORTABLE" "$VERSION")
 fi
 
 rm -rf "$STAGE"
@@ -72,8 +75,8 @@ rm -rf "$STAGE"
 echo
 echo "Release ready in dist/:"
 FILES=("$PKG" "$APPIMAGE")
-if [[ $WIN != skipped ]]; then
-    FILES+=("$WIN")
+if [[ $WIN_PORTABLE != skipped ]]; then
+    FILES+=("$WIN_PORTABLE" "$WIN_INSTALLER" "$WIN_INSTALLER.sha256")
 fi
 for f in "${FILES[@]}"; do
     printf '  %-46s %s\n' "${f#"$DIST"/}" "$(du -h "$f" | cut -f1)"

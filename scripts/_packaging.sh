@@ -99,8 +99,60 @@ pack_windows() {
         return 1
     fi
 
-    local out="$DIST/refcanvas-$ver.exe"
+    local out="$DIST/refcanvas-$ver-windows-x64-portable.exe"
     install -Dm755 "$target_dir/$target/release/refcanvas.exe" "$out"
+    printf '%s\n' "$out"
+}
+
+sha256_file() {
+    local path=$1
+    if command -v sha256sum >/dev/null; then
+        sha256sum "$path" | awk '{print $1}'
+    elif command -v shasum >/dev/null; then
+        shasum -a 256 "$path" | awk '{print $1}'
+    else
+        echo "refcanvas: no sha256sum or shasum found" >&2
+        return 1
+    fi
+}
+
+# pack_windows_installer <exe> <version> -> prints the setup path
+pack_windows_installer() {
+    local exe=$1 ver=$2
+    local out="$DIST/refcanvas-$ver-windows-x64-installer.exe"
+
+    if command -v makensis >/dev/null; then
+        makensis -V2 \
+            -DVERSION="$ver" \
+            -DBIN="$exe" \
+            -DOUTFILE="$out" \
+            -DICON="$PWD/assets/icons/refcanvas.ico" \
+            "$PWD/packaging/windows/refcanvas.nsi" >&2
+    elif command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+        # Linux release hosts usually do not ship NSIS. Use a throwaway
+        # container rather than failing after the Windows exe was built.
+        echo "refcanvas: makensis missing, building the installer with docker" >&2
+        local rel_exe=${exe#"$PWD"/}
+        local rel_out=${out#"$PWD"/}
+        if [[ $rel_exe == "$exe" || $rel_out == "$out" ]]; then
+            echo "refcanvas: installer paths must live under the repo for docker" >&2
+            return 1
+        fi
+        docker run --rm -v "$PWD:/work" -w /work debian:bookworm-slim bash -lc "
+            set -e
+            apt-get update -qq
+            apt-get install -y -qq nsis >/dev/null
+            makensis -V2 -DVERSION=\"$ver\" -DBIN=\"/work/$rel_exe\" -DOUTFILE=\"/work/$rel_out\" -DICON=\"/work/assets/icons/refcanvas.ico\" /work/packaging/windows/refcanvas.nsi
+            chown $(id -u):$(id -g) \"/work/$rel_out\"
+        " >&2
+    else
+        echo "refcanvas: makensis is missing, install NSIS to build the Windows installer." >&2
+        return 1
+    fi
+
+    local name
+    name=$(basename "$out")
+    printf '%s  %s\n' "$(sha256_file "$out")" "$name" >"$DIST/$name.sha256"
     printf '%s\n' "$out"
 }
 

@@ -1443,7 +1443,7 @@ fn hud(
     selection: Res<Selection>,
     queue: Res<ImportQueue>,
     clipboard: Res<crate::clipboard::SystemClipboard>,
-    update: Res<crate::update::UpdateStatus>,
+    mut update: ResMut<crate::update::UpdateStatus>,
     tabs: Res<Tabs>,
     real: Res<Time<Real>>,
     mut pacer: ResMut<crate::FramePacer>,
@@ -1521,25 +1521,36 @@ fn hud(
             });
         });
 
+    let badge = update.badge_text();
+    let mut reopen_update = false;
     egui::Area::new(egui::Id::new("refcanvas_status"))
         .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(10.0, -8.0))
-        .interactable(false)
+        .interactable(badge.is_some())
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                if let Some(badge) = update.badge_text() {
-                    egui::Frame::NONE
+                if let Some(badge) = &badge {
+                    let response = egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(255, 210, 0))
                         .corner_radius(0)
                         .inner_margin(egui::Margin::symmetric(4, 1))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(badge)
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(egui::Color32::BLACK),
-                            );
-                        });
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(badge.as_str())
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(egui::Color32::BLACK),
+                                )
+                                .selectable(false)
+                                .sense(egui::Sense::click()),
+                            )
+                        })
+                        .inner;
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if response.clicked() {
+                        reopen_update = true;
+                    }
                 } else {
                     ui.label(text(format!("v{}", env!("CARGO_PKG_VERSION"))).weak());
                 }
@@ -1551,6 +1562,9 @@ fn hud(
                 }
                 if let Some(count) = clipboard.copy_progress() {
                     ui.label(text(format!("copying {count} nodes")));
+                }
+                if let Some(status) = update.progress_text() {
+                    ui.label(text(status));
                 }
                 if let Some(tab) = tabs.stored.get(tabs.active)
                     && tab.merge.read_only
@@ -1586,6 +1600,10 @@ fn hud(
                 }
             });
         });
+
+    if reopen_update {
+        update.request_prompt();
+    }
 
     Ok(())
 }

@@ -74,7 +74,7 @@ Other distros may find the AppImage from the same page as well.
 
 ### Windows
 
-Windows users may find the precompiled executable from [releases](https://github.com/zspfx/refcanvas/releases).
+Windows users may find the installer (w/Auto updater) or portable from [releases](https://github.com/zspfx/refcanvas/releases).
 
 ### MacOS (Apple Silicon)
 
